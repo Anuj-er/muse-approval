@@ -23,6 +23,8 @@ private struct Report {
     var rows: [String] = []
     var guidance: String = ""
     var exitCode: Int32 = 0
+    var approvedCount = 0
+    var watchStatus = "Watching for matching uploads"
 }
 
 private func read(_ element: AXUIElement, _ attribute: String) -> (AXError, CFTypeRef?) {
@@ -530,10 +532,10 @@ private func allowVerifiedResume(card: Node, key: String, permission: WatchPermi
 
 private func checkMuse(permission: WatchPermission? = nil) -> Report {
     guard AXIsProcessTrusted() else {
-        return Report(summary: "Mac access is required.", guidance: "Enable Muse Approval Detector in System Settings → Privacy & Security → Device Control and Data Access. Then click Check Again.", exitCode: 2)
+        return Report(summary: "Mac access is required.", guidance: "Enable Muse Approval Detector in System Settings → Privacy & Security → Device Control and Data Access.", exitCode: 2, watchStatus: "Accessibility access needed")
     }
     guard let muse = NSRunningApplication.runningApplications(withBundleIdentifier: museBundleID).first(where: { !$0.isTerminated }) else {
-        return Report(summary: "Muse is closed.", guidance: "Open Muse and click Check Again.", exitCode: 3)
+        return Report(summary: "Muse is closed.", guidance: "Open Muse to check its approvals.", exitCode: 3, watchStatus: "Waiting for Muse")
     }
     let app = AXUIElementCreateApplication(muse.processIdentifier)
     var incomplete = false
@@ -554,10 +556,10 @@ private func checkMuse(permission: WatchPermission? = nil) -> Report {
     }
     let initial = refresh()
     guard hasWindows else {
-        return Report(summary: "Muse's window could not be read.", guidance: "Open its window, then click Check Again.", exitCode: 4)
+        return Report(summary: "Muse's window could not be read.", guidance: "Open its window to check its approvals.", exitCode: 4, watchStatus: "Waiting for the Muse window")
     }
     guard sectionsVisible else {
-        return Report(summary: "No Needs review section is visible.", guidance: "Open the Approvals panel in Muse and click Check Again.", exitCode: incomplete ? 5 : 0)
+        return Report(summary: "No Needs review section is visible.", guidance: "Open the Approvals panel in Muse.", exitCode: incomplete ? 5 : 0, watchStatus: "Waiting for Muse approvals")
     }
     var allowedCount = 0
     let results = CommandLine.arguments.contains("--list") ? initial : inspectDetails(in: initial, refresh: refresh) { observed in
@@ -571,6 +573,8 @@ private func checkMuse(permission: WatchPermission? = nil) -> Report {
         return status.message
     }
     var result = report(for: results, incomplete: incomplete)
+    result.approvedCount = allowedCount
+    if incomplete { result.watchStatus = "Waiting for the Muse approvals panel" }
     if allowedCount > 0 { result.summary = "Reviewed \(initial.count) requests. Clicked an approval button for \(allowedCount)." }
     return result
 }
@@ -603,125 +607,90 @@ private final class WatchPermission: @unchecked Sendable {
     }
 }
 
-private final class DetectorWindow: NSObject, NSWindowDelegate {
-    private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 610, height: 440),
-                                  styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                                  backing: .buffered, defer: false)
-    private let status = NSTextField(labelWithString: "")
-    private let watchButton = NSButton(title: "Start Watching", target: nil, action: nil)
-    private let checkButton = NSButton(title: "Check Again", target: nil, action: nil)
-    private let scroll = NSTextView.scrollableTextView()
+private let configuredForAutoApproval = !resumeUploadRules.isEmpty
+
+private final class DetectorMenu: NSObject {
+    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let status = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let total = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let toggle = NSMenuItem(title: "", action: #selector(toggleAutoApproval), keyEquivalent: "")
     private let scanQueue = DispatchQueue(label: "local.codex.muse-approval-detector.scan")
     private var permission: WatchPermission?
-    private var scanning = false
-    private var pendingWatchScan = false
     private var timer: Timer?
+    private var scanning = false
+    private var approvalCount = 0
 
     func show() {
-        window.title = detectorName
-        window.delegate = self
-        window.isReleasedWhenClosed = false
-        window.minSize = NSSize(width: 440, height: 300)
-
-        let scope = NSTextField(wrappingLabelWithString:
-            resumeUploadRules.isEmpty ? "No auto-approval rules configured."
-                : "Auto-approval covers one-time uploads that match your Workday rules.")
-        scope.font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
-        scope.textColor = .secondaryLabelColor
-        watchButton.target = self
-        watchButton.action = #selector(toggleWatch)
-        checkButton.target = self
-        checkButton.action = #selector(checkOnce)
-        let controls = NSStackView(views: [watchButton, checkButton])
-        controls.orientation = .horizontal
-        controls.spacing = 8
-        if let text = scroll.documentView as? NSTextView {
-            text.isEditable = false
-            text.isRichText = false
-            text.isSelectable = true
-            text.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
-            text.textContainerInset = NSSize(width: 8, height: 8)
-            text.setAccessibilityLabel("Scan results")
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        status.isEnabled = false
+        total.isEnabled = false
+        toggle.target = self
+        let quit = NSMenuItem(title: "Quit Muse Approval Detector", action: #selector(quitDetector), keyEquivalent: "q")
+        quit.target = self
+        for item in [status, total, .separator(), toggle, .separator(), quit] {
+            menu.addItem(item)
         }
-        scroll.borderType = .bezelBorder
-        let stack = NSStackView(views: [status, scope, scroll, controls])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 12
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        guard let content = window.contentView else { return }
-        content.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
-            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 16),
-            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -16),
-            scope.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            scroll.widthAnchor.constraint(equalTo: stack.widthAnchor)
-        ])
-        window.center()
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate()
-        checkOnce()
+        statusItem.menu = menu
+        updateMenu(configuredForAutoApproval ? "Auto-approval off" : "No auto-approval rules configured")
     }
 
-    @objc private func toggleWatch() {
+    private func updateMenu(_ message: String) {
+        let active = permission != nil
+        status.title = message
+        total.title = "Approved this session: \(approvalCount)"
+        toggle.title = active ? "Stop Auto-Approval" : "Start Auto-Approval"
+        toggle.isEnabled = configuredForAutoApproval
+        if let button = statusItem.button {
+            let symbol = active ? "checkmark.shield.fill" : "checkmark.shield"
+            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: detectorName)
+            button.image?.isTemplate = true
+            button.toolTip = "\(detectorName) — \(message)"
+        }
+    }
+
+    @objc private func toggleAutoApproval() {
         if permission != nil {
             stop()
-            // A stopped watcher has no further scans or authority.
-            window.close()
             return
         }
+        guard configuredForAutoApproval else { return }
+        let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        _ = AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
         permission = WatchPermission()
-        watchButton.title = "Stop Watching"
         timer = Timer.scheduledTimer(timeInterval: 15, target: self,
-                                     selector: #selector(watchTick), userInfo: nil, repeats: true)
-        watchTick()
+                                     selector: #selector(scan), userInfo: nil, repeats: true)
+        updateMenu("Watching for matching uploads")
+        scan()
     }
 
     private func stop() {
         permission?.stop()
         permission = nil
-        pendingWatchScan = false
         timer?.invalidate()
         timer = nil
+        updateMenu("Auto-approval off")
     }
 
-    func windowWillClose(_ notification: Notification) {
+    @objc private func quitDetector() {
         stop()
         NSApp.terminate(nil)
     }
 
-    @objc private func checkOnce() {
-        scan(using: nil)
-    }
-
-    @objc private func watchTick() {
-        guard let permission else { return }
-        if scanning {
-            pendingWatchScan = true
-        } else {
-            scan(using: permission)
-        }
-    }
-
-    private func scan(using token: WatchPermission?) {
-        guard !scanning else { return }
+    @objc private func scan() {
+        guard let token = permission, !scanning else { return }
         scanning = true
-        checkButton.isEnabled = false
-        status.stringValue = token == nil ? "Checking pending approvals…" : "Watching · Checking pending approvals…"
         scanQueue.async {
             let report = checkMuse(permission: token)
             DispatchQueue.main.async {
                 self.scanning = false
-                self.checkButton.isEnabled = true
-                if let text = self.scroll.documentView as? NSTextView {
-                    text.string = reportText(report)
-                }
-                self.status.stringValue = self.permission == nil ? "Manual check" : "Watching every 15 seconds"
-                if self.pendingWatchScan {
-                    self.pendingWatchScan = false
-                    self.watchTick()
+                self.approvalCount += report.approvedCount
+                if self.permission === token {
+                    self.updateMenu(report.watchStatus)
+                } else if self.permission != nil {
+                    self.scan()
+                } else {
+                    self.updateMenu("Auto-approval off")
                 }
             }
         }
@@ -730,11 +699,10 @@ private final class DetectorWindow: NSObject, NSWindowDelegate {
 
 private func showDetector() {
     let app = NSApplication.shared
-    app.setActivationPolicy(.regular)
-    app.finishLaunching()
-    let controller = DetectorWindow()
-    controller.show()
-    withExtendedLifetime(controller) { app.run() }
+    app.setActivationPolicy(.accessory)
+    let detector = DetectorMenu()
+    detector.show()
+    withExtendedLifetime(detector) { app.run() }
 }
 
 // Application entry point

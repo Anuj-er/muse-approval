@@ -14,13 +14,13 @@ Build with the Xcode Command Line Tools on macOS.
 
 1. Open the built app and enable **Muse Approval Detector** in **System Settings → Privacy & Security → Accessibility**. On macOS 27.2.1, look under **Device Control and Data Access**.
 2. Open **Muse → Approvals** and leave the panel open.
-3. Click **Check Again** to review requests. **Start Watching** checks about every 15 seconds. **Stop Watching** or closing the window stops the watcher.
+3. Click the shield in the Mac menu bar and choose **Start Auto-Approval**. The app checks immediately and then about every 15 seconds. The menu shows its status and how many requests it approved this session. Choose **Stop Auto-Approval** or **Quit** to stop.
 
 The app is signed for local use. After rebuilding, macOS may ask you to grant access again.
 
 ## What gets approved
 
-The rule list is empty by default, so the watcher starts in detection mode. To opt in, edit `resumeUploadRules` in [MuseApprovalDetector.swift](MuseApprovalDetector.swift) before building. Add one rule per exact PDF, Workday host, workspace folder, and scheduled task. Copy those values from the request's details in Muse. If Muse uses an employer display name in the summary, add it to `siteNames`.
+The public source ships with an empty rule list. To enable **Start Auto-Approval**, edit `resumeUploadRules` in [MuseApprovalDetector.swift](MuseApprovalDetector.swift) before building. Add one rule per exact PDF, Workday host, workspace folder, and scheduled task. Copy those values from the request's details in Muse. If Muse uses an employer display name in the summary, add it to `siteNames`.
 
 ```swift
 ResumeUploadRule(
