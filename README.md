@@ -2,7 +2,7 @@
 
 <img src="icon.png" width="96" height="96" alt="A document with a green checkmark">
 
-A small macOS helper that shows pending approvals in Meta Muse and can automatically approve matching Workday resume uploads while you watch.
+A macOS menu bar app that automatically approves matching resume uploads in Meta Muse while it is running.
 
 ## Build and run
 
@@ -20,19 +20,17 @@ The app is signed for local use. After rebuilding, macOS may ask you to grant ac
 
 ## What gets approved
 
-The public source ships with an empty rule list. To enable **Start Auto-Approval**, edit `resumeUploadRules` in [MuseApprovalDetector.swift](MuseApprovalDetector.swift) before building. Add one rule per exact PDF, Workday host, workspace folder, and scheduled task. Copy those values from the request's details in Muse. If Muse uses an employer display name in the summary, add it to `siteNames`.
+The app supports recruiting portals on Workday, Greenhouse, Lever, Ashby, SmartRecruiters, Workable, RippleHire, iCIMS, Wellfound, Internshala, and insiderOne. To add a direct employer site, put its exact hostname in `additionalCareerHosts` in [MuseApprovalDetector.swift](MuseApprovalDetector.swift).
+
+The public source ships with auto-approval disabled. Before building, set the filename prefix and workspace folder shown in your Muse request. For scheduled job searches, add their exact titles to `allowedJobTasks`.
 
 ```swift
-ResumeUploadRule(
-    host: "example.wd1.myworkdayjobs.com",
-    siteNames: ["Example Employer"],
-    filename: "Resume.pdf",
-    workspaceFolder: "workspace/resumes",
-    scheduledTask: "Job Search"
-)
+private let resumeFilenamePrefix: String? = "Applicant-Resume"
+private let resumeWorkspaceFolder: String? = "workspace/resumes"
+private let allowedJobTasks: Set<String> = ["Job Search"]
 ```
 
-For a matching request, the app uses **Allow once**, or **Allow** when Muse explicitly describes it as a one-time action. Other requests stay pending for review.
+The app checks for one PDF with the configured prefix in the configured folder. It checks that Muse displays the same HTTPS destination as the recruiting hostname. It uses **Allow once**, or **Allow** when Muse explicitly describes it as a one-time action. Other requests stay pending for review.
 
 Email sending is controlled in Muse under **Permissions → Connectors → Gmail → Send emails**. Set it to **Deny** to block Gmail sends while allowing drafting separately.
 

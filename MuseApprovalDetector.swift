@@ -231,17 +231,10 @@ private func report(for requests: [Approval], incomplete: Bool) -> Report {
                   exitCode: incomplete ? 5 : 0)
 }
 
-// Match the expanded Browser card only, using Muse's own labeled transfer fields.
-private struct ResumeUploadRule {
-    let host: String
-    let siteNames: [String]
-    let filename: String
-    let workspaceFolder: String
-    let scheduledTask: String
-}
-
-// Add a rule for each specific file, site, and scheduled task you authorize.
-private let resumeUploadRules: [ResumeUploadRule] = []
+// Set both values to opt in to automatic approval of your own resume files.
+private let resumeFilenamePrefix: String? = nil
+private let resumeWorkspaceFolder: String? = nil
+private let allowedJobTasks: Set<String> = []
 
 private func hasLossyResumeField(_ node: Node) -> Bool {
     node.hasLossyLabel || node.children.contains(where: hasLossyResumeField)
@@ -270,41 +263,66 @@ private func resumeFields(_ card: Node) -> [String: String]? {
     return Set(fields.keys) == keys ? fields : nil
 }
 
+// These hosts serve recruiting portals. Tenant domains match on label boundaries.
+private let recruitingHosts: Set<String> = [
+    "apply.workable.com", "boards.greenhouse.io", "job-boards.greenhouse.io",
+    "jobs.ashbyhq.com", "jobs.lever.co", "jobs.eu.lever.co", "jobs.smartrecruiters.com",
+    "internshala.com", "www.internshala.com", "wellfound.com", "www.wellfound.com",
+    "insiderone.in", "www.insiderone.in"
+]
+private let recruitingTenantDomains = ["myworkdayjobs.com", "ripplehire.com"]
+private let additionalCareerHosts: Set<String> = []
+
+private func isRecruitingHost(_ host: String) -> Bool {
+    guard host.utf8.count <= 253,
+          host.range(of: #"\A(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}\z"#,
+                     options: .regularExpression) != nil else { return false }
+    return recruitingHosts.contains(host) || additionalCareerHosts.contains(host)
+        || recruitingTenantDomains.contains { host.hasSuffix("." + $0) }
+        || (host.hasSuffix(".icims.com") && (host.hasPrefix("careers-") || host.hasPrefix("jobs-")))
+}
+
+private func isRecruitingDestination(_ destination: String, website: String) -> Bool {
+    guard isRecruitingHost(website),
+          let url = URLComponents(string: destination), url.scheme == "https",
+          url.percentEncodedHost == website, url.user == nil, url.password == nil, url.port == nil,
+          !destination.contains("\\"), destination.rangeOfCharacter(from: .controlCharacters) == nil else {
+        return false
+    }
+    let origin = "https://" + website
+    return destination == origin || destination.hasPrefix(origin + "/")
+}
+
+private func isConfiguredResume(_ filename: String, path: String) -> Bool {
+    guard let prefix = resumeFilenamePrefix, !prefix.isEmpty,
+          (filename == prefix + ".pdf" || ["-", "_", " "].contains { filename.hasPrefix(prefix + $0) }),
+          filename.range(of: #"\A[A-Za-z0-9]+(?:[-_ ][A-Za-z0-9]+)*\.pdf\z"#,
+                         options: [.regularExpression, .caseInsensitive]) != nil,
+          let directory = resumeWorkspaceFolder, path == directory + "/" + filename else { return false }
+    let parts = directory.split(separator: "/", omittingEmptySubsequences: false)
+    return parts.first == "workspace" && !directory.contains("\\")
+        && parts.allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
+}
+
 private func resumeDecisionKey(_ card: Node) -> String? {
     guard card.role == "AXGroup", card.labels == ["Approval request for Browser"],
           let fields = resumeFields(card), fields["Number of files"] == "1",
-          let host = fields["Website"],
-          host.range(of: #"\A(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+myworkdayjobs\.com\z"#,
-                     options: .regularExpression) != nil,
-          let origin = fields["Destination"], ["https://" + host, "https://" + host + "/"].contains(origin),
-          let filename = fields["File name"], filename.lowercased().hasSuffix(".pdf"),
-          !filename.contains("/"), !filename.contains("\\"),
-          let path = fields["File path"] else { return nil }
+          let website = fields["Website"], let destination = fields["Destination"],
+          isRecruitingDestination(destination, website: website),
+          let filename = fields["File name"], let path = fields["File path"],
+          isConfiguredResume(filename, path: path) else { return nil }
 
     let headings = card.children.filter { $0.role == "AXStaticText" || $0.role == "AXHeading" }
     guard headings.count == 1, let title = headings.first?.labels.first else { return nil }
-
-    let matched = resumeUploadRules.filter { rule in
-        let folder = rule.workspaceFolder.split(separator: "/", omittingEmptySubsequences: false)
-        guard folder.first == "workspace", folder.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
-              !rule.workspaceFolder.contains("\\"), !rule.scheduledTask.isEmpty else { return false }
-        return rule.host == host && rule.filename == filename && path == rule.workspaceFolder + "/" + filename
-            && title == "Allow Muse to upload this file using Browser for " + rule.scheduledTask + "?"
+    let uploadTitle = "Allow Muse to upload this file using Browser"
+    guard title == uploadTitle + "?" || allowedJobTasks.contains(where: { title == uploadTitle + " for " + $0 + "?" }) else {
+        return nil
     }
-    guard matched.count == 1, let rule = matched.first else { return nil }
 
     let opened = card.children.filter { $0.role == "AXButton" && $0.expanded == true }
     guard opened.count == 1, let details = opened.first,
           details.labels.contains(where: { $0.lowercased().hasSuffix("hide details") }) else { return nil }
-    let summary = details.labels.max(by: { $0.count < $1.count })?.lowercased() ?? ""
-    let quotedSummary = summary.replacingOccurrences(of: "“", with: "\"").replacingOccurrences(of: "”", with: "\"")
-    let names = [host] + rule.siteNames.map { $0.lowercased() }.filter { !$0.isEmpty }
-    let task = rule.scheduledTask.lowercased()
-    guard names.contains(where: {
-        quotedSummary.hasPrefix("muse wants to upload a file to " + $0 + " for your scheduled task \"" + task + "\"")
-    }) else { return nil }
-
-    return [title, origin, filename, path].joined(separator: "\n")
+    return [title, destination, filename, path].joined(separator: "\n")
 }
 
 private func identityText(_ text: String) -> String {
@@ -607,7 +625,7 @@ private final class WatchPermission: @unchecked Sendable {
     }
 }
 
-private let configuredForAutoApproval = !resumeUploadRules.isEmpty
+private let configuredForAutoApproval = resumeFilenamePrefix != nil && resumeWorkspaceFolder != nil
 
 private final class DetectorMenu: NSObject {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
